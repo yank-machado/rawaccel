@@ -1,3 +1,37 @@
+# Raw Accel (fork yank-machado)
+
+Fork do [Raw Accel oficial](https://github.com/RawAccelOfficial/rawaccel) com melhorias no driver e nas ferramentas.
+
+## O que muda neste fork
+
+- **Configurações ativas desde o boot.** O driver salva a última configuração aplicada em `HKLM\SYSTEM\CurrentControlSet\Services\rawaccel\Parameters` e a restaura ao iniciar o Windows, já na tela de login. Não é preciso abrir a GUI nem rodar o `writer.exe` na inicialização. O reset da GUI apaga a cópia salva.
+- **Validação no kernel.** O driver rejeita configurações com NaN, infinito ou valores fora do permitido, em vez de confiar no programa que enviou.
+- **Sem condição de corrida.** Cada dispositivo tem dois buffers de estado, trocados sob spin lock. Um pacote do mouse nunca vê uma configuração aplicada pela metade.
+- **Perfil identidade sem custo.** Se o perfil não altera o movimento, o driver pula toda a conta por pacote.
+- **GUI:** erros de configuração de dispositivo voltaram a ser mostrados (antes eram trocados pelos erros de perfil).
+- **writer.exe:** opção `--quiet` (grava erros em `writer.log` em vez de abrir janela) e procura o `settings.json` também na pasta do executável.
+
+## Build
+
+O workflow [`Build test package`](.github/workflows/build-test.yml) compila tudo a cada push e publica o artefato **RawAccel-test-x64**, com o driver assinado com um certificado de teste. Para compilar localmente (Visual Studio 2022 + WDK):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\build-test.ps1
+```
+
+## Testar o build
+
+O driver deste fork **não tem a assinatura da Microsoft**, então só carrega com o modo de teste do Windows ligado. Isso exige o Secure Boot desligado, e anti-cheats como Vanguard e FACEIT não funcionam nesse modo.
+
+1. Extraia o artefato e rode `1-preparar-e-instalar.ps1` como administrador. Reinicie.
+2. Configure na GUI (`rawaccel.exe`) e clique em Apply.
+3. Reinicie e rode `2-verificar.ps1` sem abrir a GUI: "Configurações ativas no driver" em verde confirma a restauração no boot.
+4. Para voltar ao normal: `3-reverter.ps1` como administrador e reinicie.
+
+Com o driver **oficial**, `tools/rawaccel-autostart.ps1` cria uma tarefa agendada que aplica o `settings.json` a cada logon.
+
+---
+
 # Raw Accel
 
 Raw Accel is a Windows 10 & Windows 11 x86-64 driver which allows for the acceleration of mouse input in the raw input stream. It started as a replacement for [InterAccel](https://github.com/KovaaK/InterAccel) and has been extended with more acceleration types, charts, and other features.
