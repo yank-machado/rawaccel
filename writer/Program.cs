@@ -13,16 +13,42 @@ namespace writer
     {
         static readonly string DefaultPath = "settings.json";
         static readonly string Usage = 
-            $"Usage: {AppDomain.CurrentDomain.FriendlyName} <settings file path>\n";
+            $"Usage: {AppDomain.CurrentDomain.FriendlyName} [--quiet] <settings file path>\n";
+
+        static bool Quiet = false;
+
+        static readonly string LogPath = Path.Combine(
+            AppDomain.CurrentDomain.BaseDirectory, "writer.log");
 
         static void Exit(string msg)
         {
-            MessageBox.Show(msg, "Raw Accel writer");
+            if (Quiet)
+            {
+                // sem janela: quando roda via tarefa agendada / SYSTEM, um MessageBox
+                // ficaria invisivel e travaria o processo para sempre
+                try { File.AppendAllText(LogPath, $"[{DateTime.Now:s}] {msg}\n"); } catch { }
+            }
+            else
+            {
+                MessageBox.Show(msg, "Raw Accel writer");
+            }
             Environment.Exit(1);
+        }
+
+        // Caminhos relativos sao resolvidos primeiro no diretorio atual e depois na
+        // pasta do writer.exe (atalhos/tarefas costumam rodar com outro diretorio atual).
+        static string Resolve(string path)
+        {
+            if (Path.IsPathRooted(path) || File.Exists(path)) return path;
+            var besideExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, path);
+            return File.Exists(besideExe) ? besideExe : path;
         }
 
         static void Main(string[] args)
         {
+            Quiet = args.Any(a => a == "--quiet" || a == "-q");
+            args = args.Where(a => a != "--quiet" && a != "-q").ToArray();
+
             try
             {
                 VersionHelper.ValidOrThrow();
@@ -48,7 +74,7 @@ namespace writer
                 }
                 else
                 {
-                    var result = DriverConfig.Convert(File.ReadAllText(args[0]));
+                    var result = DriverConfig.Convert(File.ReadAllText(Resolve(args[0])));
                     if (result.Item2 == null)
                     {
                         result.Item1.Activate();

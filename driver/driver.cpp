@@ -3,6 +3,7 @@
 #include <rawaccel.hpp>
 #include <rawaccel-io-def.h>
 #include <rawaccel-version.h>
+#include <rawaccel-validate.hpp>
 
 
 #ifdef ALLOC_PRAGMA
@@ -15,6 +16,8 @@
 #pragma alloc_text (PAGE, DeviceCleanup)
 #pragma alloc_text (PAGE, DeviceSetup)
 #pragma alloc_text (PAGE, WriteDelay)
+#pragma alloc_text (PAGE, ApplySettings)
+#pragma alloc_text (PAGE, LoadPersistedSettings)
 #endif
 
 using milliseconds = double;
@@ -78,58 +81,81 @@ Arguments:
     auto num_packets = InputDataEnd - InputDataStart;
 
     if (num_packets > 0 &&
-        !(InputDataStart->Flags & MOUSE_MOVE_ABSOLUTE) &&
-        devExt->enable) {
-        
-        milliseconds time;
-        if (devExt->keep_time) {
-            counter_t now = KeQueryPerformanceCounter(NULL).QuadPart;
-            counter_t ticks = now - devExt->counter;
-            devExt->counter = now;
-            milliseconds raw = ticks * global.tick_interval / num_packets;
-            time = ra::clampsd(raw, devExt->clamp.min, devExt->clamp.max);
-        }
-        else {
-            time = devExt->clamp.min;
-        }
+        !(InputDataStart->Flags & MOUSE_MOVE_ABSOLUTE)) {
 
-        auto it = InputDataStart;
-        do {
-            if (devExt->set_extra_info) {
-                union {
-                    short input[2];
-                    ULONG data;
-                } u = { short(it->LastX), short(it->LastY) };
+        // Held only while packets are modified (uncontended in practice: it is
+        // taken elsewhere only for the instant DeviceSetup flips the state).
+        KIRQL irql;
+        KeAcquireSpinLock(&devExt->state_lock, &irql);
 
-                it->ExtraInformation = u.data;
+        device_state& st = devExt->state[devExt->active_state];
+
+        if (st.enable && st.passthrough) {
+            // identity settings: nothing to compute
+            if (st.set_extra_info) {
+                auto it = InputDataStart;
+                do {
+                    union {
+                        short input[2];
+                        ULONG data;
+                    } u = { short(it->LastX), short(it->LastY) };
+
+                    it->ExtraInformation = u.data;
+                } while (++it != InputDataEnd);
+            }
+        }
+        else if (st.enable) {
+            milliseconds time;
+            if (st.keep_time) {
+                counter_t now = KeQueryPerformanceCounter(NULL).QuadPart;
+                counter_t ticks = now - devExt->counter;
+                devExt->counter = now;
+                milliseconds raw = ticks * global.tick_interval / num_packets;
+                time = ra::clampsd(raw, st.clamp.min, st.clamp.max);
+            }
+            else {
+                time = st.clamp.min;
             }
 
-            if (it->LastX || it->LastY) {
-                vec2d input = {
-                    static_cast<double>(it->LastX),
-                    static_cast<double>(it->LastY)
-                };
+            auto it = InputDataStart;
+            do {
+                if (st.set_extra_info) {
+                    union {
+                        short input[2];
+                        ULONG data;
+                    } u = { short(it->LastX), short(it->LastY) };
 
-                devExt->mod.modify(input, devExt->speed_processor, devExt->mod_settings, devExt->input_dpi_normalization_factor, time);
-
-                double carried_result_x = input.x + devExt->carry.x;
-                double carried_result_y = input.y + devExt->carry.y;
-
-                LONG out_x = static_cast<LONG>(carried_result_x);
-                LONG out_y = static_cast<LONG>(carried_result_y);
-
-                double carry_x = carried_result_x - out_x;
-                double carry_y = carried_result_y - out_y;
-
-                if (ValidCarry(carry_x, carry_y)) {
-                    devExt->carry.x = carry_x;
-                    devExt->carry.y = carry_y;
-                    it->LastX = out_x;
-                    it->LastY = out_y;
+                    it->ExtraInformation = u.data;
                 }
-            }
-        } while (++it != InputDataEnd);
 
+                if (it->LastX || it->LastY) {
+                    vec2d input = {
+                        static_cast<double>(it->LastX),
+                        static_cast<double>(it->LastY)
+                    };
+
+                    st.mod.modify(input, st.speed_processor, st.mod_settings, st.input_dpi_normalization_factor, time);
+
+                    double carried_result_x = input.x + devExt->carry.x;
+                    double carried_result_y = input.y + devExt->carry.y;
+
+                    LONG out_x = static_cast<LONG>(carried_result_x);
+                    LONG out_y = static_cast<LONG>(carried_result_y);
+
+                    double carry_x = carried_result_x - out_x;
+                    double carry_y = carried_result_y - out_y;
+
+                    if (ValidCarry(carry_x, carry_y)) {
+                        devExt->carry.x = carry_x;
+                        devExt->carry.y = carry_y;
+                        it->LastX = out_x;
+                        it->LastY = out_y;
+                    }
+                }
+            } while (++it != InputDataEnd);
+        }
+
+        KeReleaseSpinLock(&devExt->state_lock, irql);
     }
 
     (*(PSERVICE_CALLBACK_ROUTINE)devExt->UpperConnectData.ClassService)(
@@ -232,73 +258,7 @@ Return Value:
         }
         else {
             WriteDelay();
-
-            ra::io_base& input = *static_cast<ra::io_base*>(buffer);
-
-            auto modifier_bytes = size_t(input.modifier_data_size) * sizeof(ra::modifier_settings);
-            auto device_bytes = size_t(input.device_data_size) * sizeof(ra::device_settings);
-            auto alloc_size = modifier_bytes + device_bytes;
-            auto total_size = alloc_size + SIZEOF_BASE;
-
-            auto max_u32 = unsigned(-1);
-            if (modifier_bytes > max_u32 || device_bytes > max_u32 || total_size > max_u32) {
-                status = STATUS_CANCELLED;
-                break;
-            }
-
-            if (input.modifier_data_size == 0) {
-                // clear data and disable all devices
-                WdfWaitLockAcquire(global.collection_lock, NULL);
-
-                global.base_data = {};
-
-                if (global.modifier_data) {
-                    ExFreePoolWithTag(global.modifier_data, 'g');
-                    global.modifier_data = NULL;
-                    global.device_data = NULL;
-                }
-
-                auto count = WdfCollectionGetCount(global.device_collection);
-
-                for (auto i = 0u; i < count; i++) {
-                    DeviceSetup(WdfCollectionGetItem(global.device_collection, i));
-                }
-
-                WdfWaitLockRelease(global.collection_lock);
-            }
-            else if (buffer_length == total_size) {
-                void* pool = ExAllocatePoolWithTag(PagedPool, alloc_size, 'g');
-                if (!pool) {
-                    DebugPrint(("ExAllocatePoolWithTag (PagedPool) failed"));
-                    status = STATUS_UNSUCCESSFUL;
-                    break;
-                }
-                RtlCopyMemory(pool, static_cast<BYTE*>(buffer) + SIZEOF_BASE, alloc_size);
-
-                WdfWaitLockAcquire(global.collection_lock, NULL);
-
-                if (global.modifier_data) {
-                    ExFreePoolWithTag(global.modifier_data, 'g');
-                }
-
-                void* dev_data = static_cast<BYTE*>(pool) + modifier_bytes;
-                global.device_data = input.device_data_size > 0 ?
-                    static_cast<ra::device_settings*>(dev_data) :
-                    NULL;
-                global.modifier_data = static_cast<ra::modifier_settings*>(pool);
-                global.base_data = input;
-
-                auto count = WdfCollectionGetCount(global.device_collection);
-
-                for (auto i = 0u; i < count; i++) {
-                    DeviceSetup(WdfCollectionGetItem(global.device_collection, i));
-                }
-
-                WdfWaitLockRelease(global.collection_lock);
-            }
-            else {
-                status = STATUS_CANCELLED;
-            }
+            status = ApplySettings(buffer, buffer_length, true);
         }
         break;
     case ra::GET_VERSION:
@@ -363,72 +323,129 @@ RawaccelInit(WDFDRIVER driver)
     global.tick_interval = 1e3 / freq.QuadPart;
 
     global.initialized = true;
+
+    // restore the last settings written by the GUI/writer so the mouse is
+    // configured from boot (login screen included) without any startup program
+    LoadPersistedSettings();
 }
 
+// True when the active profile cannot change any movement, so the callback
+// can skip the math entirely (result would be bit-identical to the input).
+static bool
+IsIdentity(const device_state& st)
+{
+    const auto& prof = st.mod_settings.prof;
+    const auto& flags = st.mod_settings.data.flags;
+    const auto& speed_flags = st.speed_processor.speed_flags;
+
+    bool whole = speed_flags.dist_mode != ra::distance_mode::separate;
+
+    bool no_accel = prof.accel_x.mode == ra::accel_mode::noaccel &&
+        (whole || prof.accel_y.mode == ra::accel_mode::noaccel);
+
+    double dpi_adjustment = (prof.output_dpi / ra::NORMALIZED_DPI) * st.input_dpi_normalization_factor;
+
+    return no_accel &&
+        !flags.apply_rotate &&
+        !flags.apply_snap &&
+        !flags.clamp_speed &&
+        !speed_flags.should_smooth_scale &&
+        !speed_flags.should_smooth_output &&
+        dpi_adjustment == 1.0 &&
+        prof.yx_output_dpi_ratio == 1.0 &&
+        prof.lr_output_dpi_ratio == 1.0 &&
+        prof.ud_output_dpi_ratio == 1.0;
+}
+
+// Must stay in non-paged code: runs with a spin lock held.
+VOID
+PublishDeviceState(PDEVICE_EXTENSION devExt, LONG next)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&devExt->state_lock, &irql);
+    devExt->active_state = next;
+    KeReleaseSpinLock(&devExt->state_lock, irql);
+}
+
+// Caller must hold global.collection_lock (serializes all DeviceSetup calls).
 VOID
 DeviceSetup(WDFOBJECT hDevice) 
 {
+    PAGED_CODE();
+
     auto* devExt = FilterGetData(hDevice);
 
-    auto set_ext_from_cfg = [devExt](const ra::device_config& cfg) {
-        devExt->enable = !cfg.disable;
-        devExt->set_extra_info = cfg.set_extra_info;
-        devExt->input_dpi_normalization_factor = (cfg.dpi > 0) ? (ra::NORMALIZED_DPI / cfg.dpi) : 1;
+    // fill the copy the callback is NOT using, then flip
+    LONG next = devExt->active_state ^ 1;
+    device_state& st = devExt->state[next];
+
+    auto set_ext_from_cfg = [&st](const ra::device_config& cfg) {
+        st.enable = !cfg.disable;
+        st.set_extra_info = cfg.set_extra_info;
+        st.input_dpi_normalization_factor = (cfg.dpi > 0) ? (ra::NORMALIZED_DPI / cfg.dpi) : 1;
 
         bool rate_given = cfg.polling_rate > 0;
 
-        devExt->keep_time = !(cfg.poll_time_lock && rate_given);
+        st.keep_time = !(cfg.poll_time_lock && rate_given);
 
-        if (devExt->keep_time) {
-            devExt->clamp = cfg.clamp;
+        if (st.keep_time) {
+            st.clamp = cfg.clamp;
 
             if (rate_given) {
-                devExt->clamp.min = 1000.0 / cfg.polling_rate;
+                st.clamp.min = 1000.0 / cfg.polling_rate;
             }
         }
         else {
             milliseconds interval = 1000.0 / cfg.polling_rate;
-            devExt->clamp = { interval, interval };
+            st.clamp = { interval, interval };
         }
     };
 
-    auto set_mod_if_found = [devExt](auto* prof_name) {
+    auto set_mod = [&st](const ra::modifier_settings& settings) {
+        st.mod_settings = settings;
+        st.mod = { st.mod_settings };
+        st.speed_processor = {};
+        st.speed_processor.init(st.mod_settings.prof.speed_processor_args);
+    };
+
+    auto set_mod_if_found = [&set_mod](auto* prof_name) {
         for (auto i = 0u; i < global.base_data.modifier_data_size; i++) {
             auto& profile = global.modifier_data[i].prof;
 
             if (wcsncmp(prof_name, profile.name, ra::MAX_NAME_LEN) == 0) {
-                devExt->mod_settings = global.modifier_data[i];
-                devExt->mod = { devExt->mod_settings };
-                devExt->speed_processor.init(devExt->mod_settings.prof.speed_processor_args);
+                set_mod(global.modifier_data[i]);
                 return;
             }
         }
     };
 
     if (!global.modifier_data) {
-        devExt->enable = false;
-        devExt->mod = {};
-        return;
+        st.enable = false;
+        st.passthrough = true;
+        st.mod = {};
     }
-    
-    set_ext_from_cfg(global.base_data.default_dev_cfg);
-    devExt->mod_settings = *global.modifier_data;
-    devExt->mod = { devExt->mod_settings };
-    devExt->speed_processor.init(devExt->mod_settings.prof.speed_processor_args);
-    
-    for (auto i = 0u; i < global.base_data.device_data_size; i++) {
-        auto& dev_settings = global.device_data[i];
+    else {
+        set_ext_from_cfg(global.base_data.default_dev_cfg);
+        set_mod(*global.modifier_data);
 
-        if (wcsncmp(devExt->dev_id, dev_settings.id, ra::MAX_DEV_ID_LEN) == 0) {
-            set_ext_from_cfg(dev_settings.config);
+        for (auto i = 0u; i < global.base_data.device_data_size; i++) {
+            auto& dev_settings = global.device_data[i];
 
-            if (dev_settings.profile[0] != L'\0') {
-                set_mod_if_found(dev_settings.profile);
+            if (wcsncmp(devExt->dev_id, dev_settings.id, ra::MAX_DEV_ID_LEN) == 0) {
+                set_ext_from_cfg(dev_settings.config);
+
+                if (dev_settings.profile[0] != L'\0') {
+                    set_mod_if_found(dev_settings.profile);
+                }
+
+                break;
             }
-
-            break;
         }
+
+        st.passthrough = IsIdentity(st);
     }
+
+    PublishDeviceState(devExt, next);
 }
 
 VOID
@@ -448,6 +465,342 @@ WriteDelay()
     LARGE_INTEGER interval;
     interval.QuadPart = static_cast<LONGLONG>(ra::WRITE_DELAY) * -10000;
     KeDelayExecutionThread(KernelMode, FALSE, &interval);
+}
+
+// ---------------------------------------------------------------------------
+// Validation (kernel side)
+//
+// The GUI/writer already validate, but the control device accepts writes from
+// any process, and persisted settings are read back from the registry at boot,
+// so the driver no longer trusts the buffer blindly.
+// ---------------------------------------------------------------------------
+
+static __forceinline bool
+Finite(double x)
+{
+    return !ra::infnan(x); // bit test, safe under /fp:fast
+}
+
+static bool
+ValidAccelArgs(const ra::accel_args& a)
+{
+    return Finite(a.input_offset) && Finite(a.output_offset) &&
+        Finite(a.acceleration) && Finite(a.decay_rate) &&
+        Finite(a.gamma) && Finite(a.motivity) &&
+        Finite(a.exponent_classic) && Finite(a.scale) &&
+        Finite(a.exponent_power) && Finite(a.limit) &&
+        Finite(a.sync_speed) && Finite(a.smooth) &&
+        Finite(a.cap.x) && Finite(a.cap.y);
+}
+
+static bool
+ValidProfile(const ra::profile& p)
+{
+    if (!ra::valid(p)) return false;
+
+    const auto& sp = p.speed_processor_args;
+
+    bool finite = Finite(p.domain_weights.x) && Finite(p.domain_weights.y) &&
+        Finite(p.range_weights.x) && Finite(p.range_weights.y) &&
+        Finite(p.output_dpi) && Finite(p.yx_output_dpi_ratio) &&
+        Finite(p.lr_output_dpi_ratio) && Finite(p.ud_output_dpi_ratio) &&
+        Finite(p.degrees_rotation) && Finite(p.degrees_snap) &&
+        Finite(p.speed_min) && Finite(p.speed_max) &&
+        Finite(sp.lp_norm) && Finite(sp.input_speed_smooth_halflife) &&
+        Finite(sp.scale_smooth_halflife) && Finite(sp.output_speed_smooth_halflife);
+
+    if (!finite || !ValidAccelArgs(p.accel_x)) return false;
+
+    // accel_y is only used when x and y are processed separately
+    return sp.whole || ValidAccelArgs(p.accel_y);
+}
+
+static bool
+ValidDeviceConfig(const ra::device_config& c)
+{
+    // same rules as ra::valid(device_settings), plus finiteness
+    return c.dpi >= 0 &&
+        c.polling_rate >= 0 &&
+        Finite(c.clamp.min) && Finite(c.clamp.max) &&
+        c.clamp.min > 0 &&
+        c.clamp.max >= c.clamp.min;
+}
+
+// ---------------------------------------------------------------------------
+// Persistence: last applied settings are stored as REG_BINARY in
+//   HKLM\SYSTEM\CurrentControlSet\Services\rawaccel\Parameters\Settings
+// and restored in DriverEntry. A header guards against layout changes between
+// driver builds and against corruption.
+// ---------------------------------------------------------------------------
+
+namespace persist {
+
+    constexpr ULONG MAGIC = 'RAP1';
+    constexpr ULONG POOL_TAG = 'pRaR';
+    constexpr size_t MAX_PAYLOAD = 16 * 1024 * 1024;
+
+    struct alignas(alignof(ra::io_base)) header {
+        ULONG magic;
+        ULONG header_size;
+        ra::version_t version;
+        ULONG io_base_size;
+        ULONG modifier_size;
+        ULONG device_size;
+        ULONG payload_size;
+        ULONG checksum;
+        ULONG reserved;
+    };
+
+    static_assert(sizeof(header) % alignof(ra::io_base) == 0,
+        "payload after header must stay aligned");
+
+    // FNV-1a
+    static ULONG
+    checksum(const BYTE* data, size_t size)
+    {
+        ULONG h = 2166136261u;
+        for (size_t i = 0; i < size; i++) {
+            h ^= data[i];
+            h *= 16777619u;
+        }
+        return h;
+    }
+
+    static void
+    fill_header(header& h, size_t payload_size, const void* payload)
+    {
+        h = {};
+        h.magic = MAGIC;
+        h.header_size = sizeof(header);
+        h.version = ra::version;
+        h.io_base_size = sizeof(ra::io_base);
+        h.modifier_size = sizeof(ra::modifier_settings);
+        h.device_size = sizeof(ra::device_settings);
+        h.payload_size = static_cast<ULONG>(payload_size);
+        h.checksum = checksum(static_cast<const BYTE*>(payload), payload_size);
+    }
+
+    static bool
+    header_ok(const header& h, size_t blob_size)
+    {
+        return h.magic == MAGIC &&
+            h.header_size == sizeof(header) &&
+            h.version.major == ra::version.major &&
+            h.version.minor == ra::version.minor &&
+            h.version.patch == ra::version.patch &&
+            h.io_base_size == sizeof(ra::io_base) &&
+            h.modifier_size == sizeof(ra::modifier_settings) &&
+            h.device_size == sizeof(ra::device_settings) &&
+            size_t(h.payload_size) + sizeof(header) == blob_size;
+    }
+
+    static NTSTATUS
+    save(const void* payload, size_t payload_size)
+    {
+        PAGED_CODE();
+        DECLARE_CONST_UNICODE_STRING(valueName, L"Settings");
+
+        if (payload_size > MAX_PAYLOAD) return STATUS_INVALID_BUFFER_SIZE;
+
+        size_t blob_size = sizeof(header) + payload_size;
+        auto* blob = static_cast<BYTE*>(ExAllocatePoolWithTag(PagedPool, blob_size, POOL_TAG));
+        if (!blob) return STATUS_INSUFFICIENT_RESOURCES;
+
+        fill_header(*reinterpret_cast<header*>(blob), payload_size, payload);
+        RtlCopyMemory(blob + sizeof(header), payload, payload_size);
+
+        WDFKEY key;
+        NTSTATUS status = WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+
+        if (NT_SUCCESS(status)) {
+            status = WdfRegistryAssignValue(
+                key, &valueName, REG_BINARY, static_cast<ULONG>(blob_size), blob);
+            WdfRegistryClose(key);
+        }
+
+        ExFreePoolWithTag(blob, POOL_TAG);
+        return status;
+    }
+
+    static NTSTATUS
+    erase()
+    {
+        PAGED_CODE();
+        DECLARE_CONST_UNICODE_STRING(valueName, L"Settings");
+
+        WDFKEY key;
+        NTSTATUS status = WdfDriverOpenParametersRegistryKey(
+            WdfGetDriver(), KEY_READ | KEY_WRITE, WDF_NO_OBJECT_ATTRIBUTES, &key);
+
+        if (NT_SUCCESS(status)) {
+            status = WdfRegistryRemoveValue(key, &valueName);
+            WdfRegistryClose(key);
+            if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_SUCCESS;
+        }
+
+        return status;
+    }
+
+} // persist
+
+// Validates, installs and (optionally) persists a settings buffer laid out as
+// io_base + modifier_settings[] + device_settings[]. Used by the WRITE ioctl
+// and by the boot-time restore.
+NTSTATUS
+ApplySettings(const void* buffer, size_t buffer_length, bool persist_result)
+{
+    PAGED_CODE();
+
+    const auto SIZEOF_BASE = sizeof(ra::io_base);
+
+    if (buffer == NULL || buffer_length < SIZEOF_BASE) return STATUS_BUFFER_TOO_SMALL;
+
+    const ra::io_base& input = *static_cast<const ra::io_base*>(buffer);
+
+    auto modifier_bytes = size_t(input.modifier_data_size) * sizeof(ra::modifier_settings);
+    auto device_bytes = size_t(input.device_data_size) * sizeof(ra::device_settings);
+    auto alloc_size = modifier_bytes + device_bytes;
+    auto total_size = alloc_size + SIZEOF_BASE;
+
+    auto max_u32 = unsigned(-1);
+    if (modifier_bytes > max_u32 || device_bytes > max_u32 || total_size > max_u32) {
+        return STATUS_CANCELLED;
+    }
+
+    if (input.modifier_data_size == 0) {
+        // clear data and disable all devices
+        WdfWaitLockAcquire(global.collection_lock, NULL);
+
+        global.base_data = {};
+
+        if (global.modifier_data) {
+            ExFreePoolWithTag(global.modifier_data, 'g');
+            global.modifier_data = NULL;
+            global.device_data = NULL;
+        }
+
+        auto count = WdfCollectionGetCount(global.device_collection);
+
+        for (auto i = 0u; i < count; i++) {
+            DeviceSetup(WdfCollectionGetItem(global.device_collection, i));
+        }
+
+        WdfWaitLockRelease(global.collection_lock);
+
+        if (persist_result) {
+            NTSTATUS st = persist::erase();
+            if (!NT_SUCCESS(st)) DebugPrint(("persist::remove failed: 0x%x\n", st));
+        }
+
+        return STATUS_SUCCESS;
+    }
+
+    if (buffer_length != total_size) return STATUS_CANCELLED;
+
+    if (!ValidDeviceConfig(input.default_dev_cfg)) return STATUS_INVALID_PARAMETER;
+
+    void* pool = ExAllocatePoolWithTag(PagedPool, alloc_size, 'g');
+    if (!pool) {
+        DebugPrint(("ExAllocatePoolWithTag (PagedPool) failed"));
+        return STATUS_UNSUCCESSFUL;
+    }
+    RtlCopyMemory(pool, static_cast<const BYTE*>(buffer) + SIZEOF_BASE, alloc_size);
+
+    // validate our own copy (no double fetch from the caller's buffer)
+    auto* mods = static_cast<ra::modifier_settings*>(pool);
+    auto* devs = reinterpret_cast<ra::device_settings*>(static_cast<BYTE*>(pool) + modifier_bytes);
+
+    for (auto i = 0u; i < input.modifier_data_size; i++) {
+        if (!ValidProfile(mods[i].prof)) {
+            ExFreePoolWithTag(pool, 'g');
+            return STATUS_INVALID_PARAMETER;
+        }
+        // flags drive branches in the callback; derive them here instead of
+        // trusting the precomputed copy
+        mods[i].data.flags = ra::modifier_flags(mods[i].prof);
+    }
+
+    for (auto i = 0u; i < input.device_data_size; i++) {
+        if (!ValidDeviceConfig(devs[i].config)) {
+            ExFreePoolWithTag(pool, 'g');
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
+
+    WdfWaitLockAcquire(global.collection_lock, NULL);
+
+    if (global.modifier_data) {
+        ExFreePoolWithTag(global.modifier_data, 'g');
+    }
+
+    global.device_data = input.device_data_size > 0 ? devs : NULL;
+    global.modifier_data = mods;
+    global.base_data = input;
+
+    auto count = WdfCollectionGetCount(global.device_collection);
+
+    for (auto i = 0u; i < count; i++) {
+        DeviceSetup(WdfCollectionGetItem(global.device_collection, i));
+    }
+
+    WdfWaitLockRelease(global.collection_lock);
+
+    if (persist_result) {
+        // a failure here must not fail the write: the settings are already live
+        NTSTATUS st = persist::save(buffer, total_size);
+        if (!NT_SUCCESS(st)) DebugPrint(("persist::save failed: 0x%x\n", st));
+    }
+
+    return STATUS_SUCCESS;
+}
+
+VOID
+LoadPersistedSettings()
+{
+    PAGED_CODE();
+    DECLARE_CONST_UNICODE_STRING(valueName, L"Settings");
+
+    WDFKEY key;
+    NTSTATUS status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(), KEY_READ, WDF_NO_OBJECT_ATTRIBUTES, &key);
+
+    if (!NT_SUCCESS(status)) return; // nothing saved yet
+
+    ULONG blob_size = 0;
+    ULONG type = REG_NONE;
+    status = WdfRegistryQueryValue(key, &valueName, 0, NULL, &blob_size, &type);
+
+    if ((status == STATUS_BUFFER_OVERFLOW || NT_SUCCESS(status)) &&
+        type == REG_BINARY &&
+        blob_size > sizeof(persist::header) &&
+        blob_size <= sizeof(persist::header) + persist::MAX_PAYLOAD) {
+
+        auto* blob = static_cast<BYTE*>(ExAllocatePoolWithTag(PagedPool, blob_size, persist::POOL_TAG));
+
+        if (blob) {
+            ULONG read_size = 0;
+            status = WdfRegistryQueryValue(key, &valueName, blob_size, blob, &read_size, &type);
+
+            if (NT_SUCCESS(status) && read_size == blob_size && type == REG_BINARY) {
+                const auto& h = *reinterpret_cast<const persist::header*>(blob);
+                const BYTE* payload = blob + sizeof(persist::header);
+
+                if (persist::header_ok(h, blob_size) &&
+                    persist::checksum(payload, h.payload_size) == h.checksum) {
+                    status = ApplySettings(payload, h.payload_size, false);
+                    DebugPrint(("restored persisted settings: 0x%x\n", status));
+                }
+                else {
+                    DebugPrint(("persisted settings ignored (version/layout/checksum mismatch)\n"));
+                }
+            }
+
+            ExFreePoolWithTag(blob, persist::POOL_TAG);
+        }
+    }
+
+    WdfRegistryClose(key);
 }
 
 NTSTATUS
@@ -718,6 +1071,7 @@ Return Value:
     }
 
     auto* devExt = FilterGetData(hDevice);
+    KeInitializeSpinLock(&devExt->state_lock);
 
     if (NT_SUCCESS(tmp)) {
         auto* id_ptr = reinterpret_cast<WCHAR*>(iosb.Information);

@@ -1,0 +1,21 @@
+name: Build test package
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test-sign
+        shell: pwsh
+        run: ./tools/build-test.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RawAccel-test-x64
+          path: dist/RawAccel-test-x64
+          if-no-files-found: error

@@ -1,0 +1,30 @@
+﻿Raw Accel - build de teste
+===========================
+
+O que muda em relacao ao oficial
+  * As configuracoes ficam salvas no driver e voltam sozinhas a cada boot
+    (inclusive na tela de login). Nao precisa mais abrir a GUI nem o writer
+    na inicializacao.
+  * O driver valida as configuracoes recebidas (rejeita NaN/infinito e valores fora do permitido).
+  * Corrigida uma condicao de corrida ao aplicar configuracoes com o mouse em movimento.
+  * Perfil sem aceleracao (identidade): o driver nao faz nenhuma conta por pacote.
+  * Erros de configuracao de dispositivo agora aparecem na GUI (antes eram ignorados).
+  * writer.exe: opcao --quiet (sem janelas, grava em writer.log) e procura o
+    settings.json tambem na pasta do executavel.
+
+Como testar
+  1. PowerShell como administrador nesta pasta:
+       powershell -ExecutionPolicy Bypass -File .\1-preparar-e-instalar.ps1
+     (precisa do Secure Boot desligado; anti-cheats nao funcionam no modo de teste)
+  2. Reinicie.
+  3. Abra rawaccel.exe, configure e clique em Apply.
+  4. Rode .\2-verificar.ps1 -> deve mostrar "salvas no registro".
+  5. Reinicie e rode .\2-verificar.ps1 ANTES de abrir a GUI -> "ativas no driver" OK
+     significa que voltaram sozinhas no boot.
+  6. Para desligar o Raw Accel: na GUI, use o reset (as configuracoes salvas tambem sao apagadas).
+
+Voltar ao normal
+  powershell -ExecutionPolicy Bypass -File .\3-reverter.ps1  (como administrador) e reinicie.
+
+Usando o driver OFICIAL (sem modo de teste)
+  rawaccel-autostart.ps1 cria uma tarefa agendada que aplica o settings.json no logon.
