@@ -39,8 +39,10 @@ $opts = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control" -Name SystemS
 $ts = $opts -match "TESTSIGNING"
 Line $ts "Modo de teste (testsigning) ligado"
 
-$svc = sc.exe query rawaccel | Select-String "STATE"
-Line ($svc -match "RUNNING") "Servico do driver: $(($svc -replace '\s+', ' ').Trim())"
+# independente do idioma do Windows (sc.exe traduz a saida)
+$drv = Get-CimInstance Win32_SystemDriver -Filter "Name='rawaccel'" -ErrorAction SilentlyContinue
+$state = if ($drv) { [string]$drv.State } else { "nao instalado" }
+Line ($state -eq "Running") "Servico do driver: $state"
 
 $ver = [RaProbe]::Version()
 Line ($ver -ne $null) ("Driver respondendo: " + $(if ($ver) { "versao $ver" } else { "nao" }))
