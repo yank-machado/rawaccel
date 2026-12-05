@@ -27,4 +27,8 @@ Voltar ao normal
   powershell -ExecutionPolicy Bypass -File .\3-reverter.ps1  (como administrador) e reinicie.
 
 Usando o driver OFICIAL (sem modo de teste)
-  rawaccel-autostart.ps1 cria uma tarefa agendada que aplica o settings.json no logon.
+  Copie rawaccel-autostart.ps1 para a pasta do Raw Accel oficial e rode como
+  administrador: ele aplica o settings.json a cada boot, antes do login,
+  funcionando com Secure Boot, Vanguard e FACEIT.
+  ANTES de ligar o Secure Boot, rode 3-reverter.ps1 (driver de teste nao
+  carrega com Secure Boot e o Windows pode ficar sem mouse).

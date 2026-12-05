@@ -28,7 +28,17 @@ O driver deste fork **não tem a assinatura da Microsoft**, então só carrega c
 3. Reinicie e rode `2-verificar.ps1` sem abrir a GUI: "Configurações ativas no driver" em verde confirma a restauração no boot.
 4. Para voltar ao normal: `3-reverter.ps1` como administrador e reinicie.
 
-Com o driver **oficial**, `tools/rawaccel-autostart.ps1` cria uma tarefa agendada que aplica o `settings.json` a cada logon.
+## Com Secure Boot ligado (driver oficial)
+
+O driver deste fork só carrega no modo de teste. Para ter as configurações ativas desde o boot **com Secure Boot, Vanguard e FACEIT**, use o Raw Accel oficial e rode, como administrador, na pasta dele:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\rawaccel-autostart.ps1
+```
+
+O script cria uma tarefa agendada que roda como SYSTEM na inicialização do Windows e aplica o `settings.json` antes do login, com novas tentativas caso o driver ainda não esteja pronto. Use `-Modo Logon` para aplicar só no logon (sem administrador) e `-Remove` para desfazer.
+
+**Antes de ligar o Secure Boot, desinstale o driver de teste com `3-reverter.ps1`.** Um filtro de mouse que não carrega pode deixar o Windows sem mouse.
 
 ---
 
