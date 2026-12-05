@@ -22,7 +22,7 @@ Instructions for these are in the beginning of the [guide](Guide.md#installation
 No. Once settings are passed to the driver by the GUI, they stay in use until the computer is shut down.
 
 ## Does the GUI need to be run every time I start my PC?
-Yes. The driver itself does not store your settings. To enable them on PC start, run the GUI, or run `writer.exe settings.json`.
+No. The driver saves the last applied settings (in `HKLM\SYSTEM\CurrentControlSet\Services\rawaccel\Parameters`) and restores them at boot, before login. Resetting settings from the GUI also clears the saved copy. `writer.exe settings.json` still works if you want to apply a file from a script; add `--quiet` to log errors to `writer.log` instead of showing a message box.
 
 ## I don't understand something, or have some other question.
 Read the guide to see if it answers your question. If not, join our [Discord](https://discord.gg/7pQh8zH) and ask.

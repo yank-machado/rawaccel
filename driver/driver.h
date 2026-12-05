@@ -18,18 +18,30 @@
 using counter_t = long long;
 namespace ra = rawaccel;
 
-typedef struct _DEVICE_EXTENSION {
+// Everything the input callback reads that DeviceSetup can change.
+// Two copies are kept per device (double buffering): DeviceSetup fills the
+// inactive copy at PASSIVE_LEVEL, then flips the active index while holding
+// the device spin lock. The callback holds the same lock while it processes
+// packets, so it never sees a half-written configuration.
+struct device_state {
     bool enable;
     bool keep_time;
     bool set_extra_info;
+    bool passthrough;   // settings are an exact identity -> skip the math
     double input_dpi_normalization_factor;
-    counter_t counter;
     ra::time_clamp clamp;
     ra::modifier mod;
-    vec2d carry;
-    CONNECT_DATA UpperConnectData;
     ra::modifier_settings mod_settings;
     ra::speed_processor speed_processor;
+};
+
+typedef struct _DEVICE_EXTENSION {
+    KSPIN_LOCK state_lock;
+    LONG active_state;
+    device_state state[2];
+    counter_t counter;
+    vec2d carry;
+    CONNECT_DATA UpperConnectData;
     WCHAR dev_id[ra::MAX_DEV_ID_LEN];
 } DEVICE_EXTENSION, *PDEVICE_EXTENSION;
 
@@ -45,7 +57,10 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL RawaccelControl;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP DeviceCleanup;
 
 VOID DeviceSetup(WDFOBJECT);
+VOID PublishDeviceState(PDEVICE_EXTENSION, LONG);
 VOID WriteDelay(VOID);
+NTSTATUS ApplySettings(const void*, size_t, bool);
+VOID LoadPersistedSettings(VOID);
 VOID RawaccelInit(WDFDRIVER);
 NTSTATUS CreateControlDevice(WDFDRIVER);
 
